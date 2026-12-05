@@ -1,0 +1,178 @@
+--- a/include/usearch/dense/types.hpp
++++ b/include/usearch/dense/types.hpp
+@@ -226,6 +226,8 @@
+     std::size_t memory_limit = 0;
+ };
+ 
++#define USEARCH_ABS_PATCH 1
++
+ /** Optional tuning knobs for every ranking walk; zeros mean "derive from connectivity". */
+ struct search_config_t {
+ 
+@@ -245,6 +247,24 @@
+      *  that stay there while every pack of its queries scores them, and zero streams every chunk
+      *  whole; ignored elsewhere. */
+     std::size_t cache_bytes = 0;
++
++    /** [ABS patch] Adaptive Beam Search slack gamma. Zero keeps the original stopping rule; above
++     *  zero the walk stops once (1 + gamma) * d_k <= the distance of the nearest unexpanded
++     *  candidate, d_k being the k-th best distance so far, and admits to the frontier every scored
++     *  node closer than (1 + gamma) * d_k. */
++    double abs_gamma = 0;
++
++    /** [ABS patch] The k of ABS: how many results the walk keeps. Zero means @c expansion_factor.
++     *  Only read when @c abs_gamma is above zero. */
++    candidates_count_t abs_k = 0;
++
++    /** [ABS patch] A node the walk starts from, ahead of any landmark; the unknown sentinel means
++     *  none. Works with or without ABS. */
++    node_id_t entry_node = node_id_unknown_k;
++
++    /** [ABS patch] When set, the walk starts only from @c entry_node and never draws random
++     *  landmarks or re-seeds. Ignored without an @c entry_node. */
++    bool seeds_only = false;
+ };
+ 
+ /** Where a ranking writes: up to as many keys and scores per query as the matrices are wide, and
+--- a/include/usearch/dense/ram_index.hpp
++++ b/include/usearch/dense/ram_index.hpp
+@@ -3206,7 +3206,11 @@
+         requires fold<std::remove_cvref_t<fold_type_>, dot_result_t>
+     expected<search_result_t> search(vector_view_t query_vector, fold_type_&& fold, search_config_t config,
+                                      traversal_context_t& context) noexcept {
+-        return walk_(query_vector, fold, dummy_rescoring_t {}, context, config, static_cast<node_id_t>(size()));
++        node_id_t const entry[1] = {config.entry_node};
++        std::span<node_id_t const> const hinted = config.entry_node != node_id_unknown_k
++                                                      ? std::span<node_id_t const>(entry, 1)
++                                                      : std::span<node_id_t const> {};
++        return walk_(query_vector, fold, dummy_rescoring_t {}, context, config, static_cast<node_id_t>(size()), hinted);
+     }
+ 
+     /**
+@@ -5006,7 +5010,10 @@
+         if (config.traversal != traversal_t::walk_k) return {{}, status_t::unsupported_k};
+         // Every distance kernel takes its width from the geometry, so a narrower query would be over-read.
+         if (query_vector.size() != geometry_.dimensions) return {{}, status_t::config_mismatch_k};
+-        std::size_t const expansion_factor = non_zero_expansion_factor(config);
++        bool const abs_mode = config.abs_gamma > 0;
++        std::size_t const expansion_factor = abs_mode && config.abs_k ? std::size_t(config.abs_k)
++                                                                      : non_zero_expansion_factor(config);
++        bool const seeds_only = config.seeds_only && !hinted.empty();
+ 
+         // The same reservations `insert` makes, which also size the buffer `search_if` admits into.
+         if (status_t const sized = reserve_queues_(context, queue_sizes_(expansion_factor, connectivity()));
+@@ -5028,7 +5035,7 @@
+         vector_norms_t const query_norms = norms(query_vector);
+         status_t const walked = search_around<synchronization_>(
+             query_vector, query_norms, snapshot_admission_t {first_invisible_id}, expansion_factor, context, bound,
+-            fold, hinted, rescoring);
++            fold, hinted, rescoring, config.abs_gamma, seeds_only);
+ 
+         // A refused walk still ranked what it reached; the counter says the ranking is short
+         // because scratch ran out, not because the graph had nothing better.
+@@ -5404,7 +5411,7 @@
+                                            admission_type_ const& admission, std::size_t expansion_factor,
+                                            traversal_context_t& context, std::span<node_id_t const>& seeds,
+                                            fold_type_&& fold = fold_type_ {},
+-                                           rescoring_type_ const& rescoring = {}) noexcept {
++                                           rescoring_type_ const& rescoring = {}, bool seeds_only = false) noexcept {
+         results_array_t& results = context.results;
+         frontier_queue_t& frontier = context.frontier;
+         visited_set_t& visited = context.visited;
+@@ -5430,6 +5437,7 @@
+                 if (!admission.admits(landmark_node_id) || visited.contains(landmark_node_id)) continue;
+             }
+             else {
++                if (seeds_only) break; // [ABS patch] no random draws
+                 landmark_node_id = sampling_first +
+                                    uniform_below<node_id_t> {sampling_bound - sampling_first}(context.random_generator);
+                 while (visited.contains(landmark_node_id))
+@@ -5521,10 +5529,13 @@
+     status_t search_around(vector_view_t query, vector_norms_t query_norms, admission_type_ const& admission,
+                            std::size_t expansion_factor, traversal_context_t& context, results_array_t const& bound,
+                            fold_type_&& fold = fold_type_ {}, std::span<node_id_t const> seeds = {},
+-                           rescoring_type_ const& rescoring = {}) noexcept {
++                           rescoring_type_ const& rescoring = {}, double abs_gamma = 0,
++                           bool seeds_only = false) noexcept {
+         results_array_t& results = context.results;
+         frontier_queue_t& frontier = context.frontier;
+         visited_set_t& visited = context.visited;
++        bool const abs_mode = abs_gamma > 0;
++        double const abs_factor = 1.0 + abs_gamma;
+         // A sated fold or a refused re-table may have left rows held from the last walk.
+         context.ahead.clear();
+         std::size_t const node_connectivity = connectivity();
+@@ -5536,10 +5547,11 @@
+                                                                                         quad_lanes_k);
+         for (candidates_count_t landmarks_batch = 0; landmarks_batch != landmark_batches; ++landmarks_batch) {
+             auto const [seeding, seed_status] = sample_landmarks<synchronization_>(
+-                query, query_norms, admission, expansion_factor, context, seeds, fold, rescoring);
++                query, query_norms, admission, expansion_factor, context, seeds, fold, rescoring, seeds_only);
+             if (failed(seed_status)) return seed_status;
+             if (seeding == walk_step_t::sated_k) return status_t::success_k;
+             if (seeding == walk_step_t::exhausted_k) break; // Everything published is already visited.
++            if (seeds_only) break;                          // [ABS patch] one batch: the seeds alone
+         }
+ 
+         // Greedily walk the frontier nearest-first, keeping the best `expansion_factor` in `results`.
+@@ -5551,6 +5563,7 @@
+                 // Re-seed until the bound fills - a filtered walk's matches may hide in regions the
+                 // drained frontier never reached.
+                 if (bound.size() >= expansion_factor) break;
++                if (seeds_only) break; // [ABS patch] never re-seed at random
+                 auto const [seeding, seed_status] = sample_landmarks<synchronization_>(
+                     query, query_norms, admission, expansion_factor, context, seeds, fold, rescoring);
+                 if (failed(seed_status)) return seed_status;
+@@ -5569,14 +5582,18 @@
+             bool const bound_full = bound.size() == expansion_factor;
+             // Past the full bound's radius nothing deeper improves the answer, and the rows held
+             // ahead are past it too, since it only tightened after they were popped.
+-            if (bound_full && candidate.distance > bound.top().distance) {
++            // [ABS patch] with abs_gamma above zero the walk stops at (1 + gamma) * d_k <= d(candidate).
++            bool const past_radius = abs_mode ? bound_full && abs_factor * static_cast<double>(bound.top().distance) <=
++                                                                   static_cast<double>(candidate.distance)
++                                              : bound_full && candidate.distance > bound.top().distance;
++            if (past_radius) {
+                 if (&source == &frontier) break;
+                 context.ahead.clear();
+                 continue;
+             }
+             // Every other entry past that radius is never popped either: shed them when the coming
+             // expansion, at most one node's neighbors, would not fit.
+-            if (bound_full && frontier.capacity() - frontier.size() < node_connectivity)
++            if (!abs_mode && bound_full && frontier.capacity() - frontier.size() < node_connectivity)
+                 frontier.erase_below(bound.top());
+ 
+             location_t const candidate_location = chunk_schedule_t::locate(candidate.node_id);
+@@ -5611,7 +5628,7 @@
+                 }
+             // Idle threads lend the walk their share of the memory queues: keep `walk_width - 1`
+             // rows popped ahead inside the radius, their rows streaming toward L2.
+-            while (context.ahead.size() + 1 < context.walk_width && !frontier.empty() &&
++            while (!abs_mode && context.ahead.size() + 1 < context.walk_width && !frontier.empty() &&
+                    !(bound_full && frontier.top().distance > bound.top().distance)) {
+                 prefetch_neighbors_(chunk_schedule_t::locate(frontier.top().node_id));
+                 context.ahead.insert_reserved(scored_node_t(frontier.top()));
+@@ -5688,7 +5705,21 @@
+ 
+                 // One merge folds the ascending quad into the candidates; only its accepted prefix
+                 // enters the frontier. The merge precedes the marks, so a refusal keeps the quad.
+-                std::size_t const accepted_count = results.insert(admitted, expansion_factor);
++                // [ABS patch] every lane nearer than (1 + gamma) * d_k, measured before this quad, joins the
++                // frontier; the quad is ascending, so those lanes are a prefix.
++                double abs_bar = 0;
++                bool abs_open = false;
++                if (abs_mode) {
++                    abs_open = results.size() < expansion_factor;
++                    abs_bar = abs_open ? 0.0 : abs_factor * static_cast<double>(results.top().distance);
++                }
++                std::size_t accepted_count = results.insert(admitted, expansion_factor);
++                if (abs_mode) {
++                    accepted_count = 0;
++                    while (accepted_count != admitted.size() &&
++                           (abs_open || static_cast<double>(admitted[accepted_count].distance) < abs_bar))
++                        ++accepted_count;
++                }
+ 
+                 // Grow the visited set ahead of the marks - `set()` itself never rehashes.
+                 // Full quads - the hot case - mark all four lanes in one interleaved probe sweep.

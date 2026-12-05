@@ -1,0 +1,13 @@
+# datos y grafos se generan (ver README)
+datos/
+grafos/
+# binarios y compilacion
+bin/
+out/
+build/
+*.0
+*.exe
+# archivos de entorno
+.vs/
+CMakeUserPresets.json
+__pycache__/
